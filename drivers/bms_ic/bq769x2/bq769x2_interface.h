@@ -61,6 +61,17 @@ int bq769x2_direct_read_u2(const struct device *dev, const uint8_t reg_addr, uin
 int bq769x2_direct_read_i2(const struct device *dev, const uint8_t reg_addr, int16_t *value);
 
 /**
+ * Write 16-bit unsigned integer via direct command to bq769x2 IC
+ *
+ * @param dev Pointer to the driver device structure instance
+ * @param reg_addr The address to write the bytes to
+ * @param value Value that should be written
+ *
+ * @returns 0 if successful, negative errno otherwise
+ */
+int bq769x2_direct_write_u2(const struct device *dev, const uint8_t reg_addr, uint16_t value);
+
+/**
  * Execute subcommand without data (command-only) in bq769x2 IC
  *
  * @param dev Pointer to the driver device structure instance

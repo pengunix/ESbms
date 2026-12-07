@@ -40,6 +40,15 @@ config CELL_TYPE
     default 1 if CELL_TYPE_NMC
     default 2 if CELL_TYPE_LTO
 
+config BMS_UV_DEEP_SLEEP_TIMEOUT_S
+    int "Undervoltage fault timeout before deep sleep (seconds)"
+    range 10 3600
+    default 60
+    help
+      Duration in seconds that a cell undervoltage fault is displayed before
+      putting all peripherals and the MCU into deep sleep to prevent deep
+      discharge damage to the battery.
+
 endmenu
 
 # include main Zephyr menu entries from Zephyr root directory

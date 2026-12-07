@@ -8,6 +8,7 @@ target_sources(app PRIVATE
         bms_state_machine.c
         button.c
         data_objects.c
+        deep_sleep.c
         leds.c
         main.c
         ws2812_led.c

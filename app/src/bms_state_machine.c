@@ -25,16 +25,19 @@ static const struct smf_state smf_state_table[];
                                  */
 #define CHARGER_ABSENT_CYCLES 5 /* Poll cycles (~2.5s) to confirm charger removal */
 #define CHARGER_DETECT_CYCLES 6 /* Poll cycles (3s) to confirm charger/current detection */
-#define BALANCE_TIMEOUT_MS    (10 * 60 * 1000)
+#define BALANCE_TIMEOUT_MS       (10 * 60 * 1000)
+#define UV_DEEP_SLEEP_TIMEOUT_MS ((int64_t)CONFIG_BMS_UV_DEEP_SLEEP_TIMEOUT_S * 1000)
 
 /* User defined object */
 struct bms_sm_obj
 {
     struct smf_ctx ctx; /* Must be first member */
     int64_t start_time;
+    int64_t uv_err_start_time;
     struct bms_context *bms;
     uint32_t events;
     uint8_t detect_count; /* Shared debounce counter for detection logic */
+    bool uv_err_timing;
 } sm_obj;
 
 /* State change event — posted when SM leaf state changes */
@@ -306,7 +309,9 @@ static enum smf_state_result charging_run(void *obj)
 {
     struct bms_sm_obj *o = (struct bms_sm_obj *)obj;
 
-    if (check_hw_error(o)) {
+    /* Allow charging to continue while recovering from cell undervoltage only */
+    if ((o->bms->error_flags & ~BMS_ERR_CELL_UNDERVOLTAGE) != 0) {
+        smf_set_state(SMF_CTX(o), &smf_state_table[SM_ERROR]);
         return SMF_EVENT_HANDLED;
     }
 
@@ -348,10 +353,18 @@ static enum smf_state_result charging_run(void *obj)
 static void charge_entry(void *obj)
 {
     struct bms_sm_obj *o = (struct bms_sm_obj *)obj;
-    bms_ic_set_switches(o->bms->ic_dev,
-                        BMS_SWITCH_CHG | BMS_SWITCH_PCHG | BMS_SWITCH_DIS | BMS_SWITCH_PDSG);
-    o->bms->state = BMS_STATE_NORMAL;
-    LOG_INF("Entered CHARGE");
+    if (o->bms->error_flags & BMS_ERR_CELL_UNDERVOLTAGE) {
+        /* Recovery charge: keep DSG/PDSG off until cells recover above UV reset */
+        bms_ic_set_switches(o->bms->ic_dev, BMS_SWITCH_CHG | BMS_SWITCH_PCHG);
+        o->bms->state = BMS_STATE_CHG;
+        LOG_INF("Entered CHARGE (UV recovery: CHG/PCHG only)");
+    }
+    else {
+        bms_ic_set_switches(o->bms->ic_dev,
+                            BMS_SWITCH_CHG | BMS_SWITCH_PCHG | BMS_SWITCH_DIS | BMS_SWITCH_PDSG);
+        o->bms->state = BMS_STATE_NORMAL;
+        LOG_INF("Entered CHARGE");
+    }
 }
 
 static enum smf_state_result charge_run(void *obj)
@@ -361,6 +374,17 @@ static enum smf_state_result charge_run(void *obj)
     float cell_v_max = bms->ic_data.cell_voltage_max;
     float cell_chg_limit = bms->ic_conf.cell_chg_voltage_limit;
     float cell_v_diff = cell_v_max - bms->ic_data.cell_voltage_min;
+
+    /* Clear latched UV fault once hardware UV flag clears during recovery charging */
+    if ((bms->error_flags & BMS_ERR_CELL_UNDERVOLTAGE)
+        && !(bms->ic_data.error_flags & BMS_ERR_CELL_UNDERVOLTAGE))
+    {
+        bms->error_flags &= ~BMS_ERR_CELL_UNDERVOLTAGE;
+        bms_ic_set_switches(bms->ic_dev,
+                            BMS_SWITCH_CHG | BMS_SWITCH_PCHG | BMS_SWITCH_DIS | BMS_SWITCH_PDSG);
+        bms->state = BMS_STATE_NORMAL;
+        LOG_INF("Cell undervoltage cleared during charging");
+    }
 
     /* Full detection: any cell reached limit or charge current tapered off */
     if (cell_v_max >= cell_chg_limit) {
@@ -444,8 +468,8 @@ static void shutdown_entry(void *obj)
 
 static enum smf_state_result shutdown_run(void *obj)
 {
-    struct bms_sm_obj *o = (struct bms_sm_obj *)obj;
-    bms_ic_set_mode(o->bms->ic_dev, BMS_IC_MODE_OFF);
+    ARG_UNUSED(obj);
+    /* Deep sleep teardown is executed by the main thread once BMS_STATE_SHUTDOWN is set */
     return SMF_EVENT_HANDLED;
 }
 
@@ -457,18 +481,80 @@ static void err_entry(void *obj)
     bms_ic_set_switches(o->bms->ic_dev, 0);
     o->bms->dis_enable = false;
     o->bms->chg_enable = false;
+    o->bms->state = BMS_STATE_OFF;
+    o->detect_count = 0;
+    if (o->bms->error_flags & BMS_ERR_CELL_UNDERVOLTAGE) {
+        o->uv_err_start_time = k_uptime_get();
+        o->uv_err_timing = true;
+    }
+    else {
+        o->uv_err_timing = false;
+    }
     LOG_ERR("Entered ERROR, flags: 0x%08x", o->bms->error_flags);
 }
 
 static enum smf_state_result err_run(void *obj)
 {
     struct bms_sm_obj *o = (struct bms_sm_obj *)obj;
+    struct bms_context *bms = o->bms;
 
-    if (o->bms->ic_data.error_flags == 0 && (o->events & BTN_EVT_LONG_PRESS_5S)) {
-        o->bms->error_flags = 0;
-        o->bms->chg_enable = true;
-        smf_set_state(SMF_CTX(o), &smf_state_table[SM_OFF]);
-        LOG_INF("Exiting ERROR: flags cleared + long press");
+    if (o->events & BTN_EVT_LONG_PRESS_5S) {
+        if (bms->ic_data.error_flags == 0) {
+            bms->error_flags = 0;
+            bms->chg_enable = true;
+            o->uv_err_timing = false;
+            smf_set_state(SMF_CTX(o), &smf_state_table[SM_OFF]);
+            LOG_INF("Exiting ERROR: flags cleared + long press");
+            return SMF_EVENT_HANDLED;
+        }
+        else {
+            LOG_WRN("Long press in ERROR ignored: hw error_flags still active (0x%08x)",
+                    bms->ic_data.error_flags);
+        }
+    }
+
+    /* Allow charger connection to start recovery charging if UV is the only active fault */
+    if (bms->error_flags == BMS_ERR_CELL_UNDERVOLTAGE
+        && (bms->ic_data.error_flags & ~BMS_ERR_CELL_UNDERVOLTAGE) == 0
+        && bms->ic_data.connected_cells > 0)
+    {
+        float ext_v = bms->ic_data.external_voltage;
+        float total_v = bms->ic_data.total_voltage;
+        float pack_ov = bms->ic_conf.cell_ov_limit * bms->ic_data.connected_cells;
+
+        if (ext_v > total_v + CHARGER_V_THRESHOLD && ext_v <= pack_ov) {
+            o->detect_count++;
+            if (o->detect_count >= CHARGER_DETECT_CYCLES) {
+                LOG_INF("Charger detected during UV fault (ext %.2fV > pack %.2fV), starting "
+                        "recovery charge",
+                        (double)ext_v, (double)total_v);
+                bms->chg_enable = true;
+                o->uv_err_timing = false;
+                smf_set_state(SMF_CTX(o), &smf_state_table[SM_CHARGE]);
+                return SMF_EVENT_HANDLED;
+            }
+        }
+        else {
+            o->detect_count = 0;
+        }
+    }
+    else {
+        o->detect_count = 0;
+    }
+
+    /* Enter deep sleep if low-voltage fault has been displayed longer than timeout */
+    if (bms->error_flags & BMS_ERR_CELL_UNDERVOLTAGE) {
+        if (!o->uv_err_timing) {
+            o->uv_err_start_time = k_uptime_get();
+            o->uv_err_timing = true;
+        }
+        else if ((k_uptime_get() - o->uv_err_start_time) >= UV_DEEP_SLEEP_TIMEOUT_MS) {
+            LOG_WRN("Low-voltage fault exceeded %d s, entering deep sleep",
+                    CONFIG_BMS_UV_DEEP_SLEEP_TIMEOUT_S);
+            o->uv_err_timing = false;
+            smf_set_state(SMF_CTX(o), &smf_state_table[SM_SHUTDOWN]);
+            return SMF_EVENT_HANDLED;
+        }
     }
 
     return SMF_EVENT_HANDLED;

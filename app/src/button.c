@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+/* Include ESP-IDF headers first to avoid BIT() macro redefinition warnings */
+#if defined(CONFIG_SOC_SERIES_ESP32C3)
+#include <esp_sleep.h>
+#include <soc/soc_caps.h>
+#endif
+
 #include "button.h"
 
 #include <zephyr/device.h>
@@ -82,4 +88,65 @@ void button_init(void)
     gpio_add_callback(btn_dev, &btn_cb_data);
 
     LOG_INF("Button initialized");
+}
+
+void button_wait_release(void)
+{
+    if (!device_is_ready(btn_dev)) {
+        return;
+    }
+
+    if (gpio_pin_get(btn_dev, BTN_PIN) == 1) {
+        LOG_INF("Waiting for power button release before deep sleep...");
+        while (gpio_pin_get(btn_dev, BTN_PIN) == 1) {
+            k_sleep(K_MSEC(20));
+        }
+        /* Mechanical debounce settle time after release */
+        k_sleep(K_MSEC(50));
+    }
+}
+
+int button_enable_wakeup(void)
+{
+    int err;
+
+    if (!device_is_ready(btn_dev)) {
+        LOG_ERR("Button device not ready");
+        return -ENODEV;
+    }
+
+    k_work_cancel_delayable(&debounce_work);
+    k_work_cancel_delayable(&long_press_work);
+
+    (void)gpio_pin_interrupt_configure(btn_dev, BTN_PIN, GPIO_INT_DISABLE);
+
+    err = gpio_pin_configure(btn_dev, BTN_PIN, BTN_FLAGS | GPIO_INPUT);
+    if (err != 0) {
+        LOG_ERR("Failed to configure button GPIO for wakeup: %d", err);
+        return err;
+    }
+
+#if defined(CONFIG_SOC_SERIES_ESP32C3)
+    esp_err_t esp_err;
+    uint64_t pin_mask = BIT64(BTN_PIN);
+
+#if defined(SOC_GPIO_SUPPORT_HP_PERIPH_PD_SLEEP_WAKEUP)
+    esp_err = esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(
+        pin_mask,
+        (BTN_FLAGS & GPIO_ACTIVE_LOW) ? ESP_GPIO_WAKEUP_GPIO_LOW : ESP_GPIO_WAKEUP_GPIO_HIGH);
+#else
+    esp_err = esp_deep_sleep_enable_gpio_wakeup(
+        pin_mask,
+        (BTN_FLAGS & GPIO_ACTIVE_LOW) ? ESP_GPIO_WAKEUP_GPIO_LOW : ESP_GPIO_WAKEUP_GPIO_HIGH);
+#endif
+    if (esp_err != ESP_OK) {
+        LOG_ERR("Failed to enable ESP32-C3 deep-sleep wakeup on GPIO %d: %d", BTN_PIN, esp_err);
+        return -EIO;
+    }
+
+    LOG_INF("Armed ESP32-C3 deep-sleep wakeup on GPIO %d (level=%s)", BTN_PIN,
+            (BTN_FLAGS & GPIO_ACTIVE_LOW) ? "LOW" : "HIGH");
+#endif
+
+    return 0;
 }

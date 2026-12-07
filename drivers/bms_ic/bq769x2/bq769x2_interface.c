@@ -63,6 +63,19 @@ int bq769x2_direct_read_i2(const struct device *dev, const uint8_t reg_addr, int
     return err;
 }
 
+int bq769x2_direct_write_u2(const struct device *dev, const uint8_t reg_addr, uint16_t value)
+{
+    const struct bms_ic_bq769x2_config *config = dev->config;
+    uint8_t buf[2] = { value & 0x00FFU, (value >> 8) & 0x00FFU };
+
+    int err = config->write_bytes(dev, reg_addr, buf, 2);
+    if (err) {
+        LOG_ERR("direct_write_u2 failed");
+    }
+
+    return err;
+}
+
 static int bq769x2_data_read(const struct device *dev, const uint16_t addr, uint8_t *bytes,
                              const size_t num_bytes)
 {

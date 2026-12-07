@@ -34,6 +34,19 @@ extern "C" {
  */
 void button_init(void);
 
+/**
+ * Wait until the power button is released (with debounce), if currently held.
+ */
+void button_wait_release(void);
+
+/**
+ * Disable normal button interrupts and arm the power button GPIO as a
+ * deep-sleep wakeup source.
+ *
+ * @return 0 on success, negative errno on failure.
+ */
+int button_enable_wakeup(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -289,6 +289,12 @@ static int bq769x2_configure_chg_ocp(const struct device *dev, struct bms_ic_con
 
     err |= bq769x2_datamem_write_u1(dev, BQ769X2_PROT_OCC_THRESHOLD, oc_threshold);
     err |= bq769x2_datamem_write_u1(dev, BQ769X2_PROT_OCC_DELAY, oc_delay);
+    /*
+     * Default OCC recovery threshold is -200 mA (requires discharge current), which deadlocks
+     * when firmware turns off both FETs in SM_ERROR (0 mA). Use +200 mA so OCC recovers once
+     * charging current drops to 0 mA; firmware keeps FETs off until user clears SM_ERROR.
+     */
+    err |= bq769x2_datamem_write_i2(dev, BQ769X2_PROT_OCC_RECOVERY, 200);
 
     ic_conf->chg_oc_limit = oc_threshold * 2000.0F / dev_config->shunt_resistor_uohm;
     ic_conf->chg_oc_delay_ms = lroundf(6.6F + oc_delay * 3.3F);
@@ -318,6 +324,12 @@ static int bq769x2_configure_dis_ocp(const struct device *dev, struct bms_ic_con
 
     err |= bq769x2_datamem_write_u1(dev, BQ769X2_PROT_OCD1_THRESHOLD, oc_threshold);
     err |= bq769x2_datamem_write_u1(dev, BQ769X2_PROT_OCD1_DELAY, oc_delay);
+    /*
+     * Default OCD recovery threshold is +200 mA (requires charge current), which deadlocks
+     * when firmware turns off both FETs in SM_ERROR (0 mA). Use -200 mA so OCD1 recovers once
+     * discharge current drops to 0 mA; firmware keeps FETs off until user clears SM_ERROR.
+     */
+    err |= bq769x2_datamem_write_i2(dev, BQ769X2_PROT_OCD_RECOV_THRESHOLD, -200);
 
     ic_conf->dis_oc_limit = oc_threshold * 2000.0F / dev_config->shunt_resistor_uohm;
     ic_conf->dis_oc_delay_ms = lroundf(6.6F + oc_delay * 3.3F);
@@ -903,29 +915,131 @@ static int bms_ic_bq769x2_balance(const struct device *dev, uint32_t cells)
 static int bq769x2_activate(const struct device *dev)
 {
     uint16_t device_number;
+    uint16_t ctrl_status = 0;
     int err = 0;
+
+    /* Clear any latched alarm flags (releases ALERT pin after charger/fault wakeup) */
+    (void)bq769x2_direct_write_u2(dev, BQ769X2_CMD_ALARM_STATUS, 0xFFFFU);
+
+    /* If IC was left in DEEPSLEEP (e.g. after MCU deep sleep), wake it up first */
+    if (bq769x2_direct_read_u2(dev, BQ769X2_CMD_CONTROL_STATUS, &ctrl_status) == 0
+        && (ctrl_status & BQ769X2_CTRL_STATUS_DEEPSLEEP) != 0)
+    {
+        LOG_INF("BMS IC in DEEPSLEEP, sending EXIT_DEEPSLEEP");
+        (void)bq769x2_subcmd_cmd_only(dev, BQ769X2_SUBCMD_EXIT_DEEPSLEEP);
+        /* Wait for oscillator startup and initial ADC voltage scan before cell detection */
+        k_sleep(K_MSEC(300));
+    }
 
     while (bq769x2_subcmd_read_u2(dev, BQ769X2_SUBCMD_DEVICE_NUMBER, &device_number) != 0) {
         /*
          * For some boards (e.g. with ESP32-C3) the first attempt to configure the IC may fail
-         * because of glitches in the I2C communication after MCU reset. Retry multiple times.
+         * because of glitches in the I2C communication after MCU reset, or if the IC is still
+         * exiting DEEPSLEEP. Send EXIT_DEEPSLEEP and retry.
          */
-        LOG_ERR("Failed to read from BMS IC with error %d, retrying in 10s", err);
+        LOG_ERR("Failed to read from BMS IC, sending EXIT_DEEPSLEEP and retrying in 10s");
+        (void)bq769x2_subcmd_cmd_only(dev, BQ769X2_SUBCMD_EXIT_DEEPSLEEP);
         k_sleep(K_MSEC(10000));
     }
 
     err |= bq769x2_config_update_mode(dev, true);
 
     err |= bq769x2_init_config(dev);
+
+    /* Always exit CONFIG_UPDATE mode even if cell detection failed */
+    err |= bq769x2_config_update_mode(dev, false);
     if (err != 0) {
         return -EIO;
     }
 
-    err |= bq769x2_config_update_mode(dev, false);
-
     LOG_INF("Activated BMS IC 0x%x", device_number);
 
-    return err == 0 ? 0 : -EIO;
+    return 0;
+}
+
+static void bq769x2_arm_deepsleep_wakeup_alarm(const struct device *dev)
+{
+    /*
+     * Mask out active safety faults (e.g. CUV) so ALERT stays de-asserted during DEEPSLEEP,
+     * and only assert ALERT when BQ769x2 exits DEEPSLEEP (e.g. charger attached on LD pin)
+     * and completes WAKE / INITCOMP / FULLSCAN.
+     */
+    uint16_t wake_mask = BQ769X2_ALARM_WAKE | BQ769X2_ALARM_FULLSCAN | BQ769X2_ALARM_INITCOMP;
+
+    (void)bq769x2_direct_write_u2(dev, BQ769X2_CMD_ALARM_ENABLE, wake_mask);
+    (void)bq769x2_direct_write_u2(dev, BQ769X2_CMD_ALARM_STATUS, 0xFFFFU);
+}
+
+static int bq769x2_enter_deepsleep(const struct device *dev)
+{
+    uint16_t ctrl_status = 0;
+    int err;
+
+    /* Ensure all MOSFETs are forced off and allow subcommand processing to finish */
+    (void)bq769x2_subcmd_cmd_only(dev, BQ769X2_SUBCMD_ALL_FETS_OFF);
+    k_sleep(K_MSEC(10));
+
+    /*
+     * Per TI BQ769x2 TRM, the DEEPSLEEP() subcommand (0x000F) must be sent twice
+     * consecutively within 4 seconds to enter DEEPSLEEP mode.
+     */
+    err = bq769x2_subcmd_cmd_only(dev, BQ769X2_SUBCMD_DEEPSLEEP);
+    if (err != 0) {
+        return err;
+    }
+
+    k_sleep(K_MSEC(20));
+
+    err = bq769x2_subcmd_cmd_only(dev, BQ769X2_SUBCMD_DEEPSLEEP);
+    if (err != 0) {
+        return err;
+    }
+
+    /* Poll Control Status for DEEPSLEEP bit (BIT(2)) */
+    for (int i = 0; i < 5; i++) {
+        k_sleep(K_MSEC(20));
+        if (bq769x2_direct_read_u2(dev, BQ769X2_CMD_CONTROL_STATUS, &ctrl_status) == 0
+            && (ctrl_status & BQ769X2_CTRL_STATUS_DEEPSLEEP) != 0)
+        {
+            LOG_INF("BMS IC entered DEEPSLEEP (control_status=0x%04x)", ctrl_status);
+            bq769x2_arm_deepsleep_wakeup_alarm(dev);
+            return 0;
+        }
+    }
+
+    /* Retry one more DEEPSLEEP command in case the first was busy after ALL_FETS_OFF */
+    (void)bq769x2_subcmd_cmd_only(dev, BQ769X2_SUBCMD_DEEPSLEEP);
+    k_sleep(K_MSEC(30));
+
+    if (bq769x2_direct_read_u2(dev, BQ769X2_CMD_CONTROL_STATUS, &ctrl_status) == 0) {
+        if ((ctrl_status & BQ769X2_CTRL_STATUS_DEEPSLEEP) != 0) {
+            LOG_INF("BMS IC entered DEEPSLEEP on retry (control_status=0x%04x)", ctrl_status);
+            bq769x2_arm_deepsleep_wakeup_alarm(dev);
+            return 0;
+        }
+        LOG_WRN("BMS IC did not confirm DEEPSLEEP (control_status=0x%04x)", ctrl_status);
+    }
+
+    bq769x2_arm_deepsleep_wakeup_alarm(dev);
+    return 0;
+}
+
+static int bq769x2_enter_shutdown(const struct device *dev)
+{
+    int err;
+
+    /*
+     * Per TI BQ769x2 TRM, the SHUTDOWN() subcommand (0x0010) must be sent twice
+     * consecutively within 4 seconds when unsealed/full-access.
+     */
+    err = bq769x2_subcmd_cmd_only(dev, BQ769X2_SUBCMD_SHUTDOWN);
+    if (err != 0) {
+        return err;
+    }
+
+    k_sleep(K_MSEC(10));
+
+    return bq769x2_subcmd_cmd_only(dev, BQ769X2_SUBCMD_SHUTDOWN);
 }
 
 static int bms_ic_bq769x2_set_mode(const struct device *dev, enum bms_ic_mode mode)
@@ -933,8 +1047,10 @@ static int bms_ic_bq769x2_set_mode(const struct device *dev, enum bms_ic_mode mo
     switch (mode) {
         case BMS_IC_MODE_ACTIVE:
             return bq769x2_activate(dev);
+        case BMS_IC_MODE_STANDBY:
+            return bq769x2_enter_deepsleep(dev);
         case BMS_IC_MODE_OFF:
-            return bq769x2_subcmd_cmd_only(dev, BQ769X2_SUBCMD_SHUTDOWN);
+            return bq769x2_enter_shutdown(dev);
         default:
             return -ENOTSUP;
     }

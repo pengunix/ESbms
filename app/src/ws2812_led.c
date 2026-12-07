@@ -322,6 +322,18 @@ static void ws2812_thread(void *p1, void *p2, void *p3)
         }
 
         led_strip_update_rgb(strip, pixels, NUM_LEDS);
+
+        if (state == SM_SHUTDOWN) {
+            /* Stop SPI updates once LEDs are blanked for shutdown/deep sleep */
+            uint32_t wake_evts = k_event_wait(&sm_state_events, 0xFFFFFFFF, false, K_FOREVER);
+            if (wake_evts) {
+                k_event_clear(&sm_state_events, wake_evts);
+                prev_state = __builtin_ffs(wake_evts) - 1;
+                tick = 0;
+            }
+            continue;
+        }
+
         tick++;
     }
 }

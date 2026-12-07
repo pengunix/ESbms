@@ -1,5 +1,6 @@
 board:
   name: bms_c1
+  full_name: Libre Solar BMS C1
   vendor: libresolar
   socs:
     - name: esp32c3

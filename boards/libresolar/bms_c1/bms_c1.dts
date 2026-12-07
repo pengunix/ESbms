@@ -8,7 +8,7 @@
 
 /dts-v1/;
 
-#include <espressif/esp32c3/esp32c3_mini_n4.dtsi>
+#include <espressif/esp32c3/esp32c3.dtsi>
 
 #include <dt-bindings/pinctrl/esp32c3-pinctrl.h>
 #include <zephyr/dt-bindings/pinctrl/esp-pinctrl-common.h>
@@ -27,7 +27,7 @@
 	};
 
 	chosen {
-		zephyr,sram = &sram0;
+		zephyr,sram = &sram1;
 		zephyr,console = &usb_serial;
 		zephyr,shell-uart = &usb_serial;
 		zephyr,flash = &flash0;
@@ -90,7 +90,8 @@
 	bq76952: bq769x2@8 {
 		compatible = "ti,bq769x2-i2c";
 		reg = <0x08>;
-		alert-gpios = <&gpio0 2 GPIO_ACTIVE_HIGH>;
+		alert-gpios = <&gpio0 2 GPIO_ACTIVE_LOW>;
+		alert-pin-config = <0x82>;
 		used-cell-channels = <0xFFFF>;
 		crc-enabled;
 		auto-pdsg;
@@ -136,6 +137,8 @@
 
 &flash0 {
 	status = "okay";
+	reg = <0x0 DT_SIZE_M(4)>;
+	ranges = <0x0 0x0 DT_SIZE_M(4)>;
 	partitions {
 		compatible = "fixed-partitions";
 		#address-cells = <1>;

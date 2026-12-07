@@ -11,6 +11,7 @@
 
 #include "button.h"
 #include "data_objects.h"
+#include "deep_sleep.h"
 #include "helper.h"
 #include "leds.h"
 #include "thingset.h"
@@ -29,6 +30,7 @@ int main(void)
     LOG_INF("Hardware: Libre Solar %s (%s)", DT_PROP(DT_PATH(pcb), type),
             DT_PROP(DT_PATH(pcb), version_str));
     LOG_INF("Firmware: %s", FIRMWARE_VERSION_ID);
+    deep_sleep_log_wakeup_cause();
 
     if (!device_is_ready(bms.ic_dev)) {
         LOG_ERR("BMS IC not ready");
@@ -58,6 +60,10 @@ int main(void)
 
     int64_t t_start = k_uptime_get();
     while (true) {
+        if (bms.state == BMS_STATE_SHUTDOWN) {
+            bms_enter_deep_sleep(&bms);
+        }
+
         err = bms_ic_read_data(bms.ic_dev, BMS_IC_DATA_ALL);
         if (err != 0) {
             LOG_ERR("Failed to read data from BMS IC: %d", err);
